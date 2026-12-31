@@ -3,7 +3,7 @@
 # Basalt RTX 20 Series (sm_75) Single-Card Experimental Build — Linux Build & First-Run Kit
 
 <p align="center">
-  <a href="https://github.com/LANSW3315222/basalt-rtx20/releases"><img src="https://img.shields.io/badge/release-v0.1.0--rc.1-blue" alt="Release"></a>
+  <a href="https://github.com/LANSW3315222/basalt-rtx20/releases"><img src="https://img.shields.io/github/v/release/LANSW3315222/basalt-rtx20?include_prereleases&label=release" alt="Release"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"></a>
   <img src="https://img.shields.io/badge/platform-Linux%20(Ubuntu%2024.04)-orange" alt="Platform">
   <img src="https://img.shields.io/badge/CUDA-13.0%2B%20%7C%20sm__75%20%28Turing%29-lightgrey" alt="CUDA / Arch">
