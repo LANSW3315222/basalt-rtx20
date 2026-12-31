@@ -15,7 +15,8 @@ This kit provides patched source code and one-click build/test scripts for runni
 - **RTX 20 series single-card operation (what this kit does)**:
   - Based on [`kfkhyustargazee/basalt-tesla-t4`](https://github.com/kfkhyustargazee/basalt-tesla-t4) (commit `29b03e9`, a port of Basalt v0.11.0 to `sm_75`). Tesla T4 shares compute capability `7.5` (`sm_75`) with RTX 2060/2070/2080/2080 Ti. That upstream branch already implements many `sm_75` kernels (`SM75=true` MMQ/M8N8K16 kernels for IQ experts, IQ DP4A MMVQ, Turing `window_gemm` for BF16/NVFP4, FP8-to-FP16 Tensor Core `m16n8k8` GEMM, non-TMA fallback for GDN prompt, etc.), and its author claims all 696 Ninja targets compile — **but has not run inference on real hardware**.
   - **On top of that, we audited the host-side launch dispatch code** and fixed several "launch-rejection / runtime trap" routing gaps that single-card Qwen4 MoE hits (details in the next section — not compile errors, but startup blockers).
-  - **Verification status**: these patches passed file-by-file static source review; **they have not yet been compiled and inference-tested on a real RTX 20 series GPU** (the dev machine is a Mac without an NVIDIA GPU). The first round requires compiling on your Linux machine and sharing the runtime logs.
+  - **Verification status**: the kit's bundled patches originally passed static source review; on **2026-12-30 this was compiled, brought up, and fully benchmarked on a real RTX 2080 Super 8GB (`sm_75`)** (Qwen4-35B-A3B IQ3_XXS, up to 80.76 t/s mean / 87.93 t/s peak single-run decode, ~1200 t/s long-context prefill).
+  - **Important prerequisite**: beyond the kit patches, getting it to actually run on hardware requires **3 additional `sm_75` source fixes** (see the end of Section 2 and Section 6). These 3 fixes are **not yet bundled into `patches/` or `basalt-sm75-src.tar.gz` in this repo**; compiling the current repo source as-is will fail at load or runtime (details at the end of Section 2).
 
 ---
 
@@ -34,6 +35,25 @@ The patches target the `qwen4exp` model architecture (**Qwen4-35B-A3B** and **Qw
 4. **`src/kernels/cuda/native_mmvq.cu`**
    - Original `native_bf16_mmvq` internally calls `__trap()` on `< sm_80`. Added a pure FP32 FMA `BF16 × Q8_1` portable MMVQ kernel (each warp handles one row × column 32-value block dot product; mathematically equivalent, no Tensor Core dependency).
    - If MXFP8 MMVQ (`type=46`) is invoked on a device `< sm_80`, it now throws a clear error instead of trapping the GPU.
+
+### ⚠️ 3 Additional Fixes Required on Real Hardware (Not Yet Merged into This Repo’s `patches/`)
+
+On an RTX 2080 Super 8GB, applying only the 4 kit patches above still crashes at load or runtime. Hardware testing identified and fixed 3 root causes:
+
+1. **QSA attention shared memory exceeds the 64 KiB limit (`shared-memory opt-in failed` abort after loading)**
+   - Files: `src/models/qwen4exp/kernels/qsa_dec_attn_body_verify.inc`, `qsa_dec_attn_body.inc`
+   - Cause: `sm_75` allows at most **64 KiB (65,536 B)** opt-in dynamic shared memory per block, whereas `verify_attn` uses `VSmem<4>` (84,992 B) and draft wide-window `DSmem` (~80 KB).
+   - Fix: query `cudaDevAttrMaxSharedMemoryPerBlockOptin` at runtime; when `VSmem<VSTG_ONE>` doesn't fit, fall back to `verify_attn<1, VNW_ONE, 2, SEG>` (`STG=2`, `VSmem<2>` = 51,200 B). Guard the draft wide-window branch with the same check so it falls back to the existing `attn_chunk_v2` path.
+2. **Prefill Q8_0 TMA GEMM unsupported on `sm_75` (immediate prefill exit)**
+   - Files: `src/models/qwen4exp/prefill/gemm.cu`, `projection.cpp`
+   - Cause: `all_q8` and the `kQ8_0` special case hardcode `q8_multi` (TMA INT8 GEMM), which only exists on `sm_90+`.
+   - Fix: under `BASALT_CUDA_CC < 90`, disable both TMA special cases so they fall back to the built-in `dequant_f16` → FP16 staging → cuBLAS FP16 (FP32 accumulation) path (~1200 t/s measured prefill).
+3. **Missing non-cluster fallback for HC down/up 8-bit copies (layer 29 Xid 13 MMU Fault + silent wrong values on layers 1–28)**
+   - Files: `src/models/qwen4exp/kernels/fused_gr_body.inc`, `fused_gr.cu`, `include/basalt/models/qwen4exp/kernels/fused_gr.hpp`, `src/models/qwen4exp/kernels/gr.cu`
+   - Cause: in single-GPU `hc8_only()` mode, `layer_plan` keeps only 2.25 MiB INT8 copies of `hc_*_down/up` in the arena (no BF16 matrices), while `hc8_gr_read_multi` returns `false` for `< sm_90` and no non-cluster fallback exists. Execution falls into BF16 `fused_gr` kernels reading 4 MiB from 2.25 MiB INT8 buffers — layers 1–28 silently misread data, and layer 29 crosses the slab boundary into unmapped pages (MMU Fault).
+   - Fix: implemented non-cluster `gr_down_hc8_kernel` / `gr_up_hc8_kernel` (read INT8 codes + f16 scales directly, FP32 accumulation, 4 KiB dynamic smem per token, zero extra `cudaMalloc`, CUDA Graph capture-safe), wired into all three `gr_read*` entry points whenever `hc8_view(w_down)` matches.
+
+> **Patch file note**: the exported combined patch for these 3 fixes is `basalt-sm75-2080S-fixes.patch` on the test machine (apply inside `basalt-sm75/` via `patch -p1 < basalt-sm75-2080S-fixes.patch`, then rebuild the `basalt` target). It is not in this repository yet; the 3 fixes are summarized here so the failure modes are transparent.
 
 ---
 
@@ -97,8 +117,10 @@ Default download: [`DjsantiX/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Basalt`](https://hugg
 
 Only try these after Step 3 produces normal output — change one thing at a time so problems are easy to isolate:
 
+> **Measured on 2080S 8GB**: `kv=int8` + `spec=4` is stable and fastest out of the box; you do not need to stay on `SPEC=0`.
+
 ```bash
-# 1) Enable MTP speculative decoding (noticeable speedup; if draft kernels aren't adapted for sm_75, fall back to SPEC=0)
+# 1) Enable MTP speculative decoding (SPEC=4 measured best on 2080S: ~79 t/s vs ~60 t/s at SPEC=0; fall back to SPEC=0 if unstable)
 SPEC=4 ./03-run-bringup.sh
 
 # 2) Increase context size (depends on free VRAM; 11 GB / 22 GB cards have more headroom)
@@ -110,7 +132,79 @@ API endpoint: `http://127.0.0.1:8080/v1/chat/completions` (OpenAI-compatible), a
 
 ---
 
-## 6. If Something Goes Wrong — What to Send Me
+## 6. Measured Results on Real Hardware (RTX 2080 Super 8GB, 2026-12-30)
+
+Full per-run tables are in **[`BENCHMARK-2080S.md` (Chinese full report)](./BENCHMARK-2080S.md)**. Summary of key results:
+
+### 6.1 Test Platform & Verdict
+
+- **GPU**: RTX 2080 Super 8GB (`sm_75`, 48 SMs, 64 KiB opt-in shared memory limit), tested exclusively (`gpu` selects by nvidia-smi physical index).
+- **CPU / RAM / Software**: Xeon E5-2673 v3 (24 threads, AVX2, no AVX-512) / 110 GiB RAM; driver 615.71.09, CUDA 13.0, cuBLAS 13.0.2.
+- **Model**: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt` (27.93 GiB).
+- **Verdict**: **It works, and it is fast.** Decode is consistently **76–81 t/s** from 8K to 32K context (peak single run **87.93 t/s**), **74.81 t/s** even at 64K, long-document prefill **1190–1205 t/s**, peak VRAM only **6.94–7.10 GiB**. `1+1`, Python `is_prime`, and needle-in-haystack retrieval all passed.
+
+### 6.2 Optimal Settings & Key Benchmarks
+
+- **Best settings**: `kv = int8`, `spec = 4`, `max-context = 16384 ~ 32768`, keep `vram-reserve-mib` at default (do NOT lower it to 768 or below — it shrinks the expert cache and hurts decode).
+
+| Config | Decode mean t/s | Prefill | Needle retrieval | Peak VRAM |
+| --- | --- | --- | --- | --- |
+| 8K · int8 · spec=0 | 59.51 – 61.46 | 803 – 811 t/s | Pass | 6.94 – 7.00 GiB |
+| **8K · int8 · spec=4** | **80.76** (peak run 87.93) | 805 t/s (~1154 t/s on long prompt) | Pass | 6.99 GiB |
+| **16K · int8 · spec=4** (confirmation, 256 tok) | **76.08** (runs 74.75 / 77.40) | 797 t/s (1201 t/s at 10,826 tok) | Pass | 6.99 GiB |
+| **32K · int8 · spec=4** (Stage 2 / confirmation) | **78.89 / 78.19** | 796 t/s (1190 t/s at 20,264 tok) | Pass | 6.98 GiB |
+| **64K · int8 · spec=4** | **74.81** | 790 t/s (1193 t/s at 8K prompt) | Pass | 6.99 GiB |
+
+**Compared with other engines on the same 2080S** (quant packs differ, so this is a practical best-of-engine comparison, not bit-identical weights):
+
+| Engine & quant pack | Context | Decode t/s | Prefill t/s | Comparison |
+| --- | --- | --- | --- | --- |
+| **Basalt sm_75 + IQ3_XXS (this kit)** | 32K, int8, spec=4 | **78.89** | long doc **1190–1200** | baseline |
+| Strata + UD-IQ4_XS | 32K, int8, mtp=off | 67.57 (peak 71.04) | 925.8 | Basalt **~16–20% faster** |
+| Strata + UD-IQ3_XXS | 32K, int8, mtp=off | 60.13 | 1006.5 | Basalt **~26–34% faster** |
+| llama.cpp Vulkan + UD-IQ3_XXS | 16K, q4_0 KV | 30.65 | 399.1 | Basalt **~2.5× faster** |
+
+Why an 8 GB card achieves this: ~4.8 GiB VRAM holds the expert cache (4371 slots pre-filled by routing profile at startup), achieving a **93–94.4% decode expert cache hit rate**, with the remaining 4–6% served over PCIe from RAM experts (17 AVX2 threads); KV uses an elastic VRAM pool that borrows expert-cache slots on demand.
+
+### 6.3 Tuning Rules (Measured)
+
+- **`spec=4` is the sweet spot**: `spec=0/2/4/6/8` decode ≈ `60 / 73 / 79–81 / 77 / 73` t/s. Beyond spec=4, verify cost on an 8 GB card outweighs draft gains.
+- **Use `kv=int8` only**:
+  - **`fp16` KV fails to load on `sm_75`** (`ChunkSmem` ~71.7 KB exceeds 64 KiB: `shared-memory opt-in failed`).
+  - `nvfp4` KV loads but only reaches **71.15 t/s** (~10% slower than int8 — no hardware FP4 on Turing); `k8v4` reaches **73.64 t/s**.
+- **Keep default elastic sizing**: don't lower `vram-reserve-mib` or force `prefill` chunk size (`prefill: 1024` gave only +1.9% short prefill and dropped decode to 72.03 t/s).
+- **Do NOT enable `residentExperts: true` on 8 GB cards**: all experts don't fit in VRAM; keep the default expert pool.
+
+### 6.4 Long Context (128K / 256K, No RoPE Scaling Needed)
+
+The model natively supports **1M context** (`context_length = 1,048,576`, rope base 10,000,000; only 1/4 of layers are full QSA attention, the rest are fixed-state GDN linear attention). Setting `max-context` to `131072` / `262144` requires **no YaRN/linear scaling**. Three random needles were hidden at **12% / 50% / 85% depth**:
+
+| Config | Input tokens | First-token TTFT / prefill | 3 needles found | First decode | Follow-up TTFT / decode |
+| --- | --- | --- | --- | --- | --- |
+| 128K (`max-context=131072`) | 117,843 | 119.8 s / 983.8 t/s | **3/3 in correct order** | **63.72 t/s** | **0.58 s / 57.33 t/s** (117,839 tok cached) |
+| 256K (`max-context=262144`) | 234,696 | 292.8 s / 801.6 t/s | **3/3 in correct order** | 55.17 t/s | 0.71 s / 52.79 t/s |
+| **256K + `kv-resident: 32768`** | 234,696 | 286.2 s / 820.1 t/s | **3/3 in correct order** | **65.15 t/s (+18%)** | **0.68 s / 59.26 t/s (+12%)** |
+
+- **Strongly recommend `"kv-resident": 32768` for very long context**: keeps 32K cells per QSA layer in VRAM and streams the rest from pinned RAM, freeing ~2.3 GiB VRAM back to the expert cache — first-round expert hit rate rises from 56.5% to **74.2%**, follow-up hit rate from 77.1% to **89.2%**, and load time drops from 18 s to **12 s**.
+- **Prefix caching is extremely efficient**: follow-up turns on 120K / 235K token sessions reuse **99.9%** of prefix tokens, with **< 0.7 s** first-token latency.
+- Practical sweet spot on 8 GB: **16K–128K with pure VRAM KV; enable `kv-resident` at 256K**.
+
+### 6.5 Multimodal (Vision): Works Out of the Box with Zero Extra Patches
+
+Add `"vision": "dynamic"` to the model entry in the config JSON (no `basalt-vision` sidecar needed; compatible with OpenAI `image_url` base64 data URLs):
+
+- **Load & VRAM**: **24.0 s load** including a 2048×2048 warmup image; peak VRAM **7.00 GiB** (same as text-only). Vision weights stay in RAM and temporarily borrow expert-cache arena slots only during image encoding.
+- **Encoding speed**: ~530–680 merged vision tokens per image, encoded in **610–740 ms**; cached re-requests take **0.2 ms**.
+- **All 6 vision tests passed** (decode **64–85 t/s**): OCR + color recognition (64.59 t/s), exact shape counting 3/2/4 (80.96 t/s), bar chart values/differences (85.17 t/s), traffic-light state & action reasoning (69.57 t/s), two-image cross-referencing (81.03 t/s with image cache hits), and a ~24K-character document with an embedded image needle test (72.21 t/s — got both the traffic light and hidden code right).
+
+### 6.6 Known Non-Fatal Fallbacks (Warnings in Log, Correct Output)
+
+- `hc_fused` (needs 98 KiB smem) and `mid_chain` (needs 101,376 B smem) automatically fall back to unfused kernels on 64 KiB cards; with the HC8 fix above, outputs remain correct.
+- CPUs without AVX-512 VNNI/VBMI use AVX2 expert kernels; some dense projections fall back to `native_mmvq`.
+
+---
+
+## 7. If Something Goes Wrong — What to Send Me
 
 This release is a **first-time bring-up on real RTX 20 hardware**. If model loading or first inference errors out, exits, or outputs garbled text, **don't blindly retry over and over**. Pack and send me the following so I can produce a precise next revision:
 
