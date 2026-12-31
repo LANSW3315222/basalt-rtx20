@@ -1,0 +1,171 @@
+From 2d217bba6daff8ab7040d4802b848cf1bc21f633 Mon Sep 17 00:00:00 2001
+From: Local Build <local@build>
+Date: Wed, 30 Dec 2026 12:51:04 +0800
+Subject: [PATCH 1/2] qwen4exp: keep GDN and expert tiles off sm_90+ kernels on
+ sm_75
+
+---
+ include/basalt/kernels/gdn_window.hpp                |  8 +++++++-
+ .../qwen4exp/decode/verify/expert_resources.cpp      |  3 +++
+ src/models/qwen4exp/prefill/layout.cpp               | 12 ++++++++++++
+ 3 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/include/basalt/kernels/gdn_window.hpp b/include/basalt/kernels/gdn_window.hpp
+index 03b511f..04e5a04 100644
+--- a/include/basalt/kernels/gdn_window.hpp
++++ b/include/basalt/kernels/gdn_window.hpp
+@@ -172,7 +172,13 @@ void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
+ /// The verify window's GDN block around native q8_1 + qkv/z/out projections, as run: dec_gdn_rec_split beside the z
+ /// projection (z forked after the q8_1, beside qkv too), then dec_gdn_rec_norm.  Mode 1 is dec_gdn_rec after z, 2 forks
+ /// z after qkv.
+-inline constexpr int dec_gdnf_mode() { return 3; }
++inline constexpr int dec_gdnf_mode() {
++#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
++    return 0;   // dec_gdn_rec and dec_gdn_rec_seg run cluster kernels (sm_90+); below sm_90 take the unfused path
++#else
++    return 3;
++#endif
++}
+ 
+ /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
+ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
+diff --git a/src/models/qwen4exp/decode/verify/expert_resources.cpp b/src/models/qwen4exp/decode/verify/expert_resources.cpp
+index 6f26cc0..0500ae4 100644
+--- a/src/models/qwen4exp/decode/verify/expert_resources.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_resources.cpp
+@@ -43,6 +43,9 @@ int Verifier::tile_type(int64_t l) const {
+ 
+ int Verifier::tile_format(int64_t l) const {
+     if (g_ == nullptr || g_->dense() || l < 0) return 0;
++#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
++    return 0;   // expert tile kernels launch on sm_90+
++#endif
+     const auto& lay = basalt::kernels::cpu::expert_layout();
+     if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
+     const auto& f = lay.fmt[(size_t) l];
+diff --git a/src/models/qwen4exp/prefill/layout.cpp b/src/models/qwen4exp/prefill/layout.cpp
+index fb03b76..67d226f 100644
+--- a/src/models/qwen4exp/prefill/layout.cpp
++++ b/src/models/qwen4exp/prefill/layout.cpp
+@@ -190,6 +190,18 @@ const MmqPlan& mmq_plan() {
+         for (int64_t l = 0; l < layers; ++l) {
+             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
+             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
++#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
++            if (gt == GGML_TYPE_NVFP4 && dt == GGML_TYPE_NVFP4) {
++                basalt::log::error("basalt", "prefill: NVFP4 expert packs need sm_90+ tensor-core paths on this build; "
++                                             "convert an IQ or Q4_K GGUF pack with tools/convert/convert.py");
++                std::exit(1);
++            }
++            if (gt == 46 && ut == 46 && dt == 46) {
++                basalt::log::error("basalt", "prefill: MXFP8 expert packs are not enabled on this pre-sm_80 build; "
++                                             "convert an IQ or Q4_K GGUF pack with tools/convert/convert.py");
++                std::exit(1);
++            }
++#endif
+             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
+             // rows), else the FP16 path
+             if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == plan_n &&
+-- 
+2.39.2 (Apple Git-143)
+
+From 6fa4d16285723cbbff674eee76171aa4b6e2d694 Mon Sep 17 00:00:00 2001
+From: Local Build <local@build>
+Date: Wed, 30 Dec 2026 12:51:04 +0800
+Subject: [PATCH 2/2] kernels: add a portable pre-sm_80 BF16 MMVQ and refuse
+ MXFP8 below sm_80
+
+---
+ src/kernels/cuda/native_mmvq.cu | 71 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 69 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernels/cuda/native_mmvq.cu b/src/kernels/cuda/native_mmvq.cu
+index 4a8c212..d4987d3 100644
+--- a/src/kernels/cuda/native_mmvq.cu
++++ b/src/kernels/cuda/native_mmvq.cu
+@@ -720,13 +720,80 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
+     return row_bytes * std::size_t(n_out);
+ }
+ 
++namespace {
++
++// Pre-sm_80 devices have no mma.sync m16n8k16 (BF16): one warp per (row, column) sums 32-value q8_1 blocks.
++__global__ void __launch_bounds__(128) native_bf16_mmvq_portable_kernel(
++    const uint16_t* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y,
++    int n_in, int n_out, int ncols) {
++    const int lane = int(threadIdx.x) & 31;
++    const int row = int(blockIdx.x) * WARPS + int(threadIdx.x >> 5);
++    const int col = int(blockIdx.y);
++    if (row >= n_out || col >= ncols) return;
++    const int nb = n_in / Q8K;
++    const Q81Block* xc = x + (size_t) col * (size_t) nb;
++    const uint16_t* wr = w + (size_t) row * (size_t) n_in;
++    float acc = 0.0f;
++    for (int b = lane; b < nb; b += WARP) {
++        const uint16_t* wb = wr + (size_t) b * Q8K;
++        const int8_t* xb = xc[b].qs;
++        float partial = 0.0f;
++        for (int j = 0; j < Q8K; ++j) partial = __fmaf_rn(f32_from_bf16(wb[j]), float(xb[j]), partial);
++        acc = __fmaf_rn(__low2float(xc[b].ds), partial, acc);
++    }
++    for (int offset = WARP / 2; offset > 0; offset >>= 1)
++        acc += __shfl_xor_sync(0xffffffffu, acc, offset, WARP);
++    if (lane == 0) y[(size_t) col * (size_t) n_out + row] = acc;
++}
++
++void native_bf16_mmvq_portable(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
++                               void* stream) {
++    validate_shape(n_in, ncols, Q8K);
++    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
++    validate_pointer(weights);
++    validate_pointer(x_q8_1);
++    validate_pointer(y);
++    begin_launch(stream);
++    const auto* w = static_cast<const uint16_t*>(weights);
++    const auto* x = static_cast<const Q81Block*>(x_q8_1);
++    const dim3 grid(unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), unsigned(ncols));
++    native_bf16_mmvq_portable_kernel<<<grid, WARP * WARPS, 0, static_cast<cudaStream_t>(stream)>>>(w, x, y, n_in, n_out, ncols);
++    launch_check();
++}
++
++int native_mmvq_device_major() {
++    static thread_local int cached_dev = -1, cached_major = 0;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
++    if (dev != cached_dev) {
++        int major = 0;
++        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return 0;
++        }
++        cached_dev = dev;
++        cached_major = major;
++    }
++    return cached_major;
++}
++
++}  // namespace
++
+ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                  int n_in, int n_out, int ncols, void* stream) {
+     // the types whose kernels take at most MAX_NCOLS columns run a wider call in tiles of MAX_NCOLS columns: a column's
+     // dots are its own, so its bits do not depend on its tile (the weights come from L2 after the first)
+     if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+-    if (ggml_type == 46) return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+-    if (ggml_type == 30) return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
++    if (ggml_type == 46) {
++        if (native_mmvq_device_major() < 8)
++            basalt::throw_invalid("native MXFP8 MMVQ requires sm_80+; convert an IQ or Q4_K pack for sm_75");
++        return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
++    }
++    if (ggml_type == 30) {
++        if (native_mmvq_device_major() < 8)
++            return native_bf16_mmvq_portable(weights, x_q8_1, y, n_in, n_out, ncols, stream);
++        return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
++    }
+     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
+                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
+     if (tiled) {
+-- 
+2.39.2 (Apple Git-143)
+

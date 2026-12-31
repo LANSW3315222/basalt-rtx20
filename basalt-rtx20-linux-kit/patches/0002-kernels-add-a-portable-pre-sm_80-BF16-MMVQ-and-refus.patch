@@ -1,0 +1,100 @@
+From 6fa4d16285723cbbff674eee76171aa4b6e2d694 Mon Sep 17 00:00:00 2001
+From: Local Build <local@build>
+Date: Wed, 30 Dec 2026 12:51:04 +0800
+Subject: [PATCH 2/2] kernels: add a portable pre-sm_80 BF16 MMVQ and refuse
+ MXFP8 below sm_80
+
+---
+ src/kernels/cuda/native_mmvq.cu | 71 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 69 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernels/cuda/native_mmvq.cu b/src/kernels/cuda/native_mmvq.cu
+index 4a8c212..d4987d3 100644
+--- a/src/kernels/cuda/native_mmvq.cu
++++ b/src/kernels/cuda/native_mmvq.cu
+@@ -720,13 +720,80 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
+     return row_bytes * std::size_t(n_out);
+ }
+ 
++namespace {
++
++// Pre-sm_80 devices have no mma.sync m16n8k16 (BF16): one warp per (row, column) sums 32-value q8_1 blocks.
++__global__ void __launch_bounds__(128) native_bf16_mmvq_portable_kernel(
++    const uint16_t* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y,
++    int n_in, int n_out, int ncols) {
++    const int lane = int(threadIdx.x) & 31;
++    const int row = int(blockIdx.x) * WARPS + int(threadIdx.x >> 5);
++    const int col = int(blockIdx.y);
++    if (row >= n_out || col >= ncols) return;
++    const int nb = n_in / Q8K;
++    const Q81Block* xc = x + (size_t) col * (size_t) nb;
++    const uint16_t* wr = w + (size_t) row * (size_t) n_in;
++    float acc = 0.0f;
++    for (int b = lane; b < nb; b += WARP) {
++        const uint16_t* wb = wr + (size_t) b * Q8K;
++        const int8_t* xb = xc[b].qs;
++        float partial = 0.0f;
++        for (int j = 0; j < Q8K; ++j) partial = __fmaf_rn(f32_from_bf16(wb[j]), float(xb[j]), partial);
++        acc = __fmaf_rn(__low2float(xc[b].ds), partial, acc);
++    }
++    for (int offset = WARP / 2; offset > 0; offset >>= 1)
++        acc += __shfl_xor_sync(0xffffffffu, acc, offset, WARP);
++    if (lane == 0) y[(size_t) col * (size_t) n_out + row] = acc;
++}
++
++void native_bf16_mmvq_portable(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
++                               void* stream) {
++    validate_shape(n_in, ncols, Q8K);
++    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
++    validate_pointer(weights);
++    validate_pointer(x_q8_1);
++    validate_pointer(y);
++    begin_launch(stream);
++    const auto* w = static_cast<const uint16_t*>(weights);
++    const auto* x = static_cast<const Q81Block*>(x_q8_1);
++    const dim3 grid(unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), unsigned(ncols));
++    native_bf16_mmvq_portable_kernel<<<grid, WARP * WARPS, 0, static_cast<cudaStream_t>(stream)>>>(w, x, y, n_in, n_out, ncols);
++    launch_check();
++}
++
++int native_mmvq_device_major() {
++    static thread_local int cached_dev = -1, cached_major = 0;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
++    if (dev != cached_dev) {
++        int major = 0;
++        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return 0;
++        }
++        cached_dev = dev;
++        cached_major = major;
++    }
++    return cached_major;
++}
++
++}  // namespace
++
+ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                  int n_in, int n_out, int ncols, void* stream) {
+     // the types whose kernels take at most MAX_NCOLS columns run a wider call in tiles of MAX_NCOLS columns: a column's
+     // dots are its own, so its bits do not depend on its tile (the weights come from L2 after the first)
+     if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+-    if (ggml_type == 46) return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+-    if (ggml_type == 30) return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
++    if (ggml_type == 46) {
++        if (native_mmvq_device_major() < 8)
++            basalt::throw_invalid("native MXFP8 MMVQ requires sm_80+; convert an IQ or Q4_K pack for sm_75");
++        return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
++    }
++    if (ggml_type == 30) {
++        if (native_mmvq_device_major() < 8)
++            return native_bf16_mmvq_portable(weights, x_q8_1, y, n_in, n_out, ncols, stream);
++        return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
++    }
+     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
+                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
+     if (tiled) {
+-- 
+2.39.2 (Apple Git-143)
+
