@@ -2,6 +2,13 @@
 
 # Basalt RTX 20 Series (sm_75) Single-Card Experimental Build — Linux Build & First-Run Kit
 
+<p align="center">
+  <a href="https://github.com/LANSW3315222/basalt-rtx20/releases"><img src="https://img.shields.io/badge/release-v0.1.0--rc.1-blue" alt="Release"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20(Ubuntu%2024.04)-orange" alt="Platform">
+  <img src="https://img.shields.io/badge/CUDA-13.0%2B%20%7C%20sm__75%20%28Turing%29-lightgrey" alt="CUDA / Arch">
+</p>
+
 This kit provides patched source code and one-click build/test scripts for running **Basalt on a single NVIDIA RTX 20-series GPU acting as the sole/main card (NVIDIA Turing `sm_75`) on Linux (Ubuntu 24.04)**.
 
 ---
@@ -74,7 +81,16 @@ On an RTX 2080 Super 8GB, applying only the 4 kit patches above still crashes at
 
 ## 4. Up and Running in 3 Steps (run on an Ubuntu 24.04 machine)
 
-Clone this repository (or download it as a ZIP) and copy it to your Linux machine.
+**Option A: Download a Release package (recommended)**
+
+Go to the [Releases page](https://github.com/LANSW3315222/basalt-rtx20/releases) and download `basalt-rtx20-linux-kit-*.tar.gz`. Verify against `SHA256SUMS.txt` and extract:
+
+```bash
+tar -xzf basalt-rtx20-linux-kit-*.tar.gz
+cd basalt-rtx20-linux-kit
+```
+
+**Option B: Clone the repository directly**
 
 ```bash
 git clone https://github.com/LANSW3315222/basalt-rtx20.git
@@ -230,3 +246,11 @@ Send me `hw-info.txt`, `last-server-log.txt`, and the generated config file `run
 - **Missing `python3-venv` / `ensurepip`**: run `sudo apt install -y python3-venv`.
 - **Doctor reports Python package version mismatch**: do not manually upgrade numpy/jinja inside `.venv`; re-running `01-build-linux.sh` restores exact pinned versions from `uv.lock`.
 - **Want to re-apply patches onto a clean upstream tree**: `basalt-sm75-src.tar.gz` already contains the patches applied. If you have a clean repo of your own, apply `git am < patches/0001-*.patch` followed by the remaining patch files in `patches/`.
+
+---
+
+## License & Credits
+
+- Licensed under the [MIT License](./LICENSE), matching upstream Basalt (see `THIRD_PARTY_LICENSES` in the source bundle for bundled dependencies).
+- Based on Basalt (MIT, Copyright © Jesús Gulfo) and the community branch [`kfkhyustargazee/basalt-tesla-t4`](https://github.com/kfkhyustargazee/basalt-tesla-t4). Unofficial community port — not affiliated with official Basalt.
+- Release history: [CHANGELOG.md](./CHANGELOG.md).

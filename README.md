@@ -2,6 +2,13 @@
 
 # Basalt RTX 20 系（sm_75）单卡实验版 — Linux 编译与首跑包
 
+<p align="center">
+  <a href="https://github.com/LANSW3315222/basalt-rtx20/releases"><img src="https://img.shields.io/badge/release-v0.1.0--rc.1-blue" alt="Release"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20(Ubuntu%2024.04)-orange" alt="Platform">
+  <img src="https://img.shields.io/badge/CUDA-13.0%2B%20%7C%20sm__75%20%28Turing%29-lightgrey" alt="CUDA / Arch">
+</p>
+
 这个包是为你的 **单张 20 系显卡独立当主卡（NVIDIA Turing `sm_75`）+ Linux（Ubuntu 24.04）** 需求准备的源码与一键编译/测试脚本。
 
 ---
@@ -74,7 +81,15 @@
 
 ## 4. 三步跑起来（在 Ubuntu 24.04 机器上执行）
 
-把本仓库克隆（或下载 ZIP）到你的 Linux 机器上，进入 `basalt-rtx20-linux-kit` 目录。
+**方式一：下载 Releases 发行包（推荐）**
+前往 [Releases 页面](https://github.com/LANSW3315222/basalt-rtx20/releases) 下载最新 `basalt-rtx20-linux-kit-*.tar.gz`，解压后直接使用（含源码包、脚本、补丁与说明），可先用 `SHA256SUMS.txt` 校验完整性：
+
+```bash
+tar -xzf basalt-rtx20-linux-kit-*.tar.gz
+cd basalt-rtx20-linux-kit
+```
+
+**方式二：直接克隆仓库**
 
 ```bash
 git clone https://github.com/LANSW3315222/basalt-rtx20.git
@@ -225,3 +240,12 @@ tail -n 200 server.log > last-server-log.txt
 - **报 `python3-venv` / `ensurepip` 缺失**：执行 `sudo apt install -y python3-venv`。
 - **doctor 提示 Python 包版本不符**：不要手动升级 `.venv` 里的 numpy/jinja 等包，重跑 `01-build-linux.sh` 会按 `uv.lock` 恢复精确版本。
 - **想换回干净上游重新应用补丁**：解压 `basalt-sm75-src.tar.gz` 的目录已经打好补丁；若你自己有干净仓库，可用 `git am < patches/0001-*.patch` 依次应用 `patches/` 里的两个补丁文件。
+
+---
+
+## 许可证与致谢 / License & Credits
+
+- 本仓库采用 [MIT License](./LICENSE)（遵循上游 Basalt 许可证，附带第三方依赖许可见源码包内 `THIRD_PARTY_LICENSES`）。
+- 上游项目：[Basalt](https://github.com/)（MIT，Copyright © Jesús Gulfo）及社区分支 [`kfkhyustargazee/basalt-tesla-t4`](https://github.com/kfkhyustargazee/basalt-tesla-t4)。
+- 本仓库包含移植补丁、Linux 一键脚本与 RTX 20 系真机测试报告；非官方原版项目。
+- 更新记录见 [CHANGELOG.md](./CHANGELOG.md)。

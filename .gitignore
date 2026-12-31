@@ -1,0 +1,22 @@
+# Build & Python artifacts
+build/
+build-*/
+basalt-rtx20-linux-kit/basalt-sm75/
+basalt-rtx20-linux-kit/basalt-sm75/.venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Model weights & downloaded packs (large binaries)
+*.basalt
+*.gguf
+
+# Logs and local runtime files
+*.log
+run-config.json
+server.log
+hw-info.txt
+last-server-log.txt
+
+# OS files
+.DS_Store
