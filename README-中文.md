@@ -1,3 +1,5 @@
+<p align="right"><strong>简体中文</strong> | <a href="./README.en.md">English</a></p>
+
 # Basalt RTX 20 系（sm_75）单卡实验版 — Linux 编译与首跑包
 
 这个包是为你的 **单张 20 系显卡独立当主卡（NVIDIA Turing `sm_75`）+ Linux（Ubuntu 24.04）** 需求准备的源码与一键编译/测试脚本。
@@ -52,10 +54,11 @@
 
 ## 4. 三步跑起来（在 Ubuntu 24.04 机器上执行）
 
-把整个 `basalt-rtx20-linux-kit` 文件夹（或 `basalt-rtx20-linux-kit.tar.gz` 解压后）拷到你的 Linux 机器上。
+把本仓库克隆（或下载 ZIP）到你的 Linux 机器上，进入 `basalt-rtx20-linux-kit` 目录。
 
 ```bash
-cd basalt-rtx20-linux-kit
+git clone https://github.com/LANSW3315222/basalt-rtx20.git
+cd basalt-rtx20/basalt-rtx20-linux-kit
 chmod +x 01-build-linux.sh 02-download-model.sh 03-run-bringup.sh
 
 # 第 0 步：确保系统依赖已装（若未装）
